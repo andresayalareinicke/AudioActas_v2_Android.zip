@@ -305,6 +305,9 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                     .post(multipart)
                     .build()
 
+                var shouldSwitchModel = false
+                var shouldRetryDelay = false
+
                 try {
                     client.newCall(request).execute().use { response ->
                         val body = response.body?.string().orEmpty()
@@ -317,12 +320,11 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                         }
                         if (response.code == 429 || response.code >= 500) {
                             if (attempt < 2) {
-                                onProgress("Servidor ocupado en $partLabel. Reintentando...")
-                                delay(3500L)
+                                shouldRetryDelay = true
                             }
                         } else {
                             // 400 / 403 / 404: probar el siguiente modelo disponible
-                            break
+                            shouldSwitchModel = true
                         }
                     }
                 } catch (e: IllegalStateException) {
@@ -332,6 +334,14 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                     if (attempt < 2) {
                         delay(2500L)
                     }
+                }
+
+                if (shouldSwitchModel) {
+                    break
+                }
+                if (shouldRetryDelay) {
+                    onProgress("Servidor ocupado en $partLabel. Reintentando...")
+                    delay(3500L)
                 }
             }
         }
