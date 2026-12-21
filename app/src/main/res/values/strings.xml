@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AudioActas</string>
+    <string name="app_subtitle">Actas y resúmenes con IA</string>
+    <string name="select_audio">Seleccionar audio</string>
+    <string name="download_txt">Descargar .txt</string>
+    <string name="settings">Ajustes</string>
+    <string name="empty_title">Listo para resumir tus grabaciones</string>
+    <string name="empty_body">Toca \"Seleccionar audio\" para elegir una reunión, nota de voz o video MP4. Los archivos largos se dividen automáticamente respetando los minutos exactos.</string>
+    <string name="empty_tip">Cuando el informe esté listo, se activará el botón \"Descargar .txt\" en la barra superior.</string>
+</resources>

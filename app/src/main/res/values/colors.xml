@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hero_start">#1E1B4B</color>
+    <color name="hero_center">#4338CA</color>
+    <color name="hero_end">#7C3AED</color>
+
+    <color name="brand_primary">#4F46E5</color>
+    <color name="brand_primary_soft">#EEF2FF</color>
+    <color name="brand_secondary">#7C3AED</color>
+
+    <color name="accent_emerald">#059669</color>
+    <color name="accent_emerald_bright">#10B981</color>
+    <color name="accent_emerald_soft">#D1FAE5</color>
+
+    <color name="app_bg">#F3F5FC</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_subtle_bg">#F8FAFC</color>
+    <color name="card_stroke">#E2E8F0</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_on_hero">#FFFFFF</color>
+    <color name="text_on_hero_muted">#C7D2FE</color>
+
+    <color name="glass_fill">#29FFFFFF</color>
+    <color name="glass_stroke">#4DFFFFFF</color>
+    <color name="handle_color">#CBD5E1</color>
+</resources>

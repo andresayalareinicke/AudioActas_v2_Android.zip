@@ -1,0 +1,1 @@
+# Reglas basicas de ProGuard
