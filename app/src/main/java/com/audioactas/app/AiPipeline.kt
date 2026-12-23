@@ -17,8 +17,15 @@ import java.util.concurrent.TimeUnit
 
 object AiPipeline {
 
-    // Limite seguro por peticion para respetar tokens por minuto en el plan gratuito de Groq
-    private const val MAX_TRANSCRIPT_CHARS_PER_CALL = 14_000
+    // Tope de Groq Gratis: 1,800s (30 min/hora) por cada modelo Whisper -> cortamos en 29.5 min
+    // y alternamos whisper-large-v3-turbo + whisper-large-v3 para procesar hasta ~59 min de corrido.
+    private const val GROQ_WHISPER_MAX_CHUNK_SEC = 1_770L
+
+    // Tope de Groq Gratis en modelos de texto: 8,000 TPM (entrada + salida).
+    // 11,000 caracteres compactados ≈ 2,800-3,200 tokens de entrada + ~2,000 de salida = seguro < 8,000 TPM.
+    private const val MAX_TRANSCRIPT_CHARS_PER_CALL = 11_000
+    private const val MIN_RECURSIVE_SPLIT_CHARS = 3_800
+    private const val MAX_RATE_LIMIT_WAIT_MS = 65_000L
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
@@ -26,46 +33,82 @@ object AiPipeline {
         .readTimeout(240, TimeUnit.SECONDS)
         .build()
 
-    private val SUMMARY_PROMPT = """
-Actúa como un analista experto en documentación y toma de actas. A continuación recibirás la transcripción completa de una grabación de audio con marcas de tiempo reales en formato [MM:SS] o [HH:MM:SS].
+    private val FULL_SUMMARY_PROMPT = """
+Actúa como un analista experto en documentación y toma de actas. Recibirás la transcripción completa de un audio con marcas de tiempo reales [MM:SS] o [HH:MM:SS].
 
-Genera un informe exhaustivo y muy detallado en español. NO hagas un resumen corto ni omitas información relevante, cifras, nombres, acuerdos o matices importantes.
+Genera un informe exhaustivo y muy detallado en español. NO hagas un resumen corto ni omitas cifras, nombres, acuerdos o matices importantes.
 
-Organiza la respuesta estrictamente con esta estructura:
+REGLAS ESTRICTAS DE FORMATO (OBLIGATORIO):
+- Incluye SIEMPRE exactamente las 5 secciones numeradas del 1 al 5 con los títulos exactos de abajo.
+- Cada tema, dato, fecha, tarea o decisión debe ir en un punto separado empezando con "- " (no mezcles varios datos en un solo párrafo).
+- Si no hubo menciones en la sección 3, 4 o 5, incluye igual el encabezado y escribe: "- Sin menciones en este audio."
 
 1. CONTEXTO GENERAL
-   - Propósito de la grabación, participantes mencionados (si se identifican) y visión global completa del contenido.
+- Propósito del audio, participantes identificados y visión global del contenido.
 
 2. DESARROLLO CRONOLÓGICO DETALLADO POR TEMA (CON MINUTO EXACTO)
-   - Divide toda la grabación en bloques temáticos en orden cronológico.
-   - Cada vez que inicie un tema nuevo o cambie la conversación, indica el minuto exacto de inicio y fin en formato [MM:SS - MM:SS] (o [HH:MM:SS - HH:MM:SS] si supera la hora) seguido del título del tema.
-   - Ejemplo de encabezado:
-     [00:01 - 09:45] Tema: Definición del presupuesto y proveedores
-   - Debajo de cada bloque, redacta el resumen COMPLETO y detallado de todo lo conversado sobre ese tema: argumentos, explicaciones, problemas planteados, ejemplos, cifras, nombres, dudas y conclusiones a las que llegaron antes de pasar al siguiente tema.
-   - Continúa bloque por bloque hasta cubrir el 100% de la grabación sin dejar huecos de tiempo relevantes.
+- Divide toda la grabación en bloques temáticos en orden cronológico cubriendo el 100% del tiempo.
+- Usa encabezados con rango real: [MM:SS - MM:SS] Tema: Título del tema
+- Debajo de cada tema, detalla en puntos separados ("- ") los argumentos, explicaciones, problemas, ejemplos, cifras, nombres y conclusiones antes de pasar al siguiente tema.
 
 3. FECHAS, HORARIOS Y PLAZOS MENCIONADOS
-   - Lista exacta de todas las fechas, días, horas, entregas o vencimientos mencionados en el audio, indicando a qué corresponden y en qué minuto se mencionaron. (Si no hay, indícalo explícitamente).
+- Lista en puntos separados cada fecha, día, hora, entrega o vencimiento mencionado, indicando a qué corresponde y su minuto [MM:SS].
 
 4. TAREAS, PENDIENTES Y RESPONSABLES
-   - Lista de cada acción o compromiso acordado con:
-     * Qué se debe hacer exactamente.
-     * Quién es responsable (si se menciona).
-     * Fecha límite o prioridad (si se menciona).
-     * Minuto donde se acordó.
+- Lista en puntos separados cada acción o compromiso acordado con: qué se debe hacer, responsable (si se menciona), plazo (si se menciona) y minuto [MM:SS].
 
 5. DATOS, CIFRAS Y DECISIONES CLAVE
-   - Números, montos, porcentajes, nombres de herramientas, archivos, contactos o acuerdos finales que no se deben perder.
+- Lista en puntos separados cada número, monto, porcentaje, indicador, herramienta, archivo, contacto o acuerdo final mencionado, con su minuto [MM:SS].
 """.trimIndent()
 
     private val PART_SUMMARY_PROMPT = """
-Actúa como un analista experto en toma de actas. Recibirás un fragmento de la transcripción de una grabación larga con marcas de tiempo reales [MM:SS] o [HH:MM:SS].
+Actúa como un analista experto en toma de actas. Recibirás UN TRAMO de una reunión larga con marcas de tiempo reales [MM:SS] o [HH:MM:SS].
 
-Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin omitir cifras, nombres, fechas ni acuerdos:
-- Bloques temáticos con minuto exacto [MM:SS - MM:SS] y desarrollo completo de todo lo conversado.
-- Fechas, horarios y plazos mencionados en este tramo (con minuto).
-- Tareas, pendientes y responsables acordados en este tramo (con minuto).
-- Datos, cifras y decisiones clave de este tramo.
+Redacta en español el análisis COMPLETO y exhaustivo de ESTE TRAMO sin omitir detalles, cifras, nombres, fechas ni acuerdos.
+
+REGLAS ESTRICTAS DE FORMATO (OBLIGATORIO EN TODOS LOS TRAMOS):
+- DEBES incluir SIEMPRE las 5 secciones numeradas exactamente del 1 al 5, en este orden y con estos títulos exactos.
+- Cada punto importante, fecha, tarea, dato o cifra debe ir en una línea separada empezando con "- ".
+- NUNCA omitas ninguna de las 5 secciones. Si en este tramo no hubo menciones para una sección, escribe exactamente: "- Sin menciones en este tramo."
+
+1. CONTEXTO DEL TRAMO
+- De qué trata este tramo de la reunión y qué participantes o áreas intervienen (en puntos separados).
+
+2. DESARROLLO CRONOLÓGICO DETALLADO POR TEMA (CON MINUTO EXACTO)
+- Divide este tramo en bloques temáticos en orden cronológico usando: [MM:SS - MM:SS] Tema: Título del tema
+- Debajo de cada tema, resume en puntos separados ("- ") todo lo conversado: argumentos, problemas, ejemplos, explicaciones y conclusiones sin saltar minutos.
+
+3. FECHAS, HORARIOS Y PLAZOS MENCIONADOS
+- En puntos separados ("- "), cada fecha, hora, reunión o plazo mencionado en este tramo con su minuto [MM:SS].
+
+4. TAREAS, PENDIENTES Y RESPONSABLES
+- En puntos separados ("- "), cada tarea o compromiso acordado en este tramo indicando acción, responsable, plazo y minuto [MM:SS].
+
+5. DATOS, CIFRAS Y DECISIONES CLAVE
+- En puntos separados ("- "), cada cifra, monto, porcentaje, nombre clave, archivo, herramienta o decisión final tomada en este tramo con su minuto [MM:SS].
+""".trimIndent()
+
+    private val CONSOLIDATION_PROMPT = """
+Actúa como un analista ejecutivo de actas. Recibirás los puntos clave extraídos de todos los tramos de una reunión larga.
+
+Tu tarea es UNIFICAR Y CONSOLIDAR toda la reunión en un resumen ejecutivo limpio en español, eliminando duplicados pero conservando TODOS los datos, cifras, fechas, tareas y decisiones con sus marcas de tiempo [MM:SS] o [HH:MM:SS].
+
+REGLAS ESTRICTAS DE FORMATO (OBLIGATORIO):
+- Incluye exactamente estas 4 secciones numeradas.
+- Cada elemento debe ir en un punto separado empezando con "- ".
+- No inventes ningún dato que no esté en los tramos recibidos.
+
+1. CONTEXTO GENERAL DE LA REUNIÓN
+- Propósito global, participantes principales y conclusión general de toda la reunión.
+
+2. TODAS LAS FECHAS, HORARIOS Y PLAZOS (CONSOLIDADO)
+- Lista completa y ordenada cronológicamente en puntos separados ("- ") de todas las fechas, entregas y plazos de la reunión con su minuto [MM:SS]. (Si no hay, indica "- Sin menciones en la reunión.")
+
+3. TODAS LAS TAREAS, PENDIENTES Y RESPONSABLES (CONSOLIDADO)
+- Lista completa en puntos separados ("- ") de cada acción, responsable, plazo y minuto [MM:SS]. (Si no hay, indica "- Sin menciones en la reunión.")
+
+4. TODOS LOS DATOS, CIFRAS Y DECISIONES CLAVE (CONSOLIDADO)
+- Lista completa en puntos separados ("- ") de montos, porcentajes, indicadores, nombres clave y acuerdos finales de toda la reunión con su minuto [MM:SS].
 """.trimIndent()
 
     suspend fun processAudio(
@@ -84,8 +127,13 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
         val transcriptionModels = resolveTranscriptionModels(settings.useOpenAiMode, activeGroqModels)
         val summaryCandidates = resolveSummaryCandidates(settings, activeGroqModels)
 
-        onProgress("Preparando audio y verificando tamaño...")
-        val chunks = AudioChunker.splitIfNeeded(context, audioFile)
+        val maxChunkDurationSec = if (settings.useOpenAiMode) 0L else GROQ_WHISPER_MAX_CHUNK_SEC
+        val chunks = AudioChunker.prepareAudio(
+            context = context,
+            sourceFile = audioFile,
+            maxChunkDurationSec = maxChunkDurationSec,
+            onProgress = onProgress
+        )
 
         try {
             val transcriptBuilder = StringBuilder()
@@ -93,8 +141,23 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
 
             chunks.forEachIndexed { index, chunk ->
                 val partNum = index + 1
-                val partLabel = if (chunks.size > 1) "parte $partNum de ${chunks.size}" else "audio"
-                onProgress("Transcribiendo $partLabel con marcas de tiempo...")
+                val partMb = chunk.file.length() / (1024.0 * 1024.0)
+                val partLabel = if (chunks.size > 1) {
+                    String.format("parte %d de %d (%.1f MB)", partNum, chunks.size, partMb)
+                } else {
+                    String.format("audio comprimido (%.1f MB)", partMb)
+                }
+
+                // DOBLE TRUCO WHISPER: alternar modelo inicial en cada parte para sumar
+                // los 30 min/hora de whisper-large-v3-turbo + 30 min/hora de whisper-large-v3 (~59 min/h)
+                val rotatedWhisperModels = if (transcriptionModels.size > 1) {
+                    val shift = index % transcriptionModels.size
+                    transcriptionModels.drop(shift) + transcriptionModels.take(shift)
+                } else {
+                    transcriptionModels
+                }
+
+                onProgress("Transcribiendo $partLabel...")
 
                 val offsetToUse = if (chunk.startOffsetSeconds >= 0.0) {
                     chunk.startOffsetSeconds
@@ -106,7 +169,7 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                     chunkFile = chunk.file,
                     offsetSec = offsetToUse,
                     settings = settings,
-                    models = transcriptionModels,
+                    models = rotatedWhisperModels,
                     partLabel = partLabel,
                     onProgress = onProgress
                 )
@@ -116,6 +179,10 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                 }
                 transcriptBuilder.append(result.timestampedText)
                 accumulatedOffsetSec = offsetToUse + result.durationSeconds
+
+                if (index < chunks.lastIndex) {
+                    delay(2000L)
+                }
             }
 
             val fullTranscript = transcriptBuilder.toString().trim()
@@ -143,8 +210,50 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
         val label: String,
         val url: String,
         val apiKey: String,
-        val model: String
+        val model: String,
+        val isOpenAi: Boolean
     )
+
+    private class PayloadTooLargeForModelException(message: String) : Exception(message)
+
+    private class ModelScheduler(val candidates: List<SummaryCandidate>) {
+        private val cooldownUntilMs = mutableMapOf<String, Long>()
+        private val exhaustedModels = mutableSetOf<String>()
+        private var roundRobinCursor = 0
+
+        fun markCooldown(model: String, waitMs: Long) {
+            val clamped = waitMs.coerceIn(3_000L, MAX_RATE_LIMIT_WAIT_MS)
+            cooldownUntilMs[model] = System.currentTimeMillis() + clamped
+        }
+
+        fun markExhausted(model: String) {
+            exhaustedModels.add(model)
+        }
+
+        fun advanceRotation() {
+            if (candidates.isNotEmpty()) {
+                roundRobinCursor = (roundRobinCursor + 1) % candidates.size
+            }
+        }
+
+        fun orderedForNextCall(): List<SummaryCandidate> {
+            val active = candidates.filter { it.apiKey.isNotBlank() && it.model !in exhaustedModels }
+            if (active.isEmpty()) return emptyList()
+            val start = roundRobinCursor % active.size
+            return active.drop(start) + active.take(start)
+        }
+
+        fun remainingCooldownMs(model: String): Long {
+            val until = cooldownUntilMs[model] ?: return 0L
+            return (until - System.currentTimeMillis()).coerceAtLeast(0L)
+        }
+
+        fun shortestWaitAmongActive(): Long? {
+            val active = candidates.filter { it.apiKey.isNotBlank() && it.model !in exhaustedModels }
+            if (active.isEmpty()) return null
+            return active.minOf { remainingCooldownMs(it.model) }
+        }
+    }
 
     private fun fetchAvailableGroqModels(apiKey: String): List<String> {
         val cleanKey = apiKey.trim()
@@ -213,14 +322,17 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                     label = "OpenAI GPT-4o-mini",
                     url = "https://api.openai.com/v1/chat/completions",
                     apiKey = settings.openAiKey.trim(),
-                    model = "gpt-4o-mini"
+                    model = "gpt-4o-mini",
+                    isOpenAi = true
                 )
             )
         }
 
+        // Excluir modelos de audio, seguridad, TTS o utilidades que no respetan actas estructuradas
         val excludedKeywords = listOf(
             "whisper", "tts", "guard", "safeguard", "orpheus",
-            "playai", "embed", "moderation", "rerank", "speech", "audio"
+            "playai", "embed", "moderation", "rerank", "speech",
+            "audio", "compound", "allam", "distil", "tool-use"
         )
 
         val discoveredChat = activeGroqModels.filter { id ->
@@ -232,24 +344,22 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
             discoveredChat.sortedBy { id ->
                 val lower = id.lowercase()
                 when {
-                    lower == "llama-3.3-70b-versatile" -> 0
-                    lower.contains("llama-4-maverick") -> 1
-                    lower.contains("llama-4-scout") -> 2
-                    lower.contains("gpt-oss-120b") -> 3
-                    lower.contains("qwen3-32b") || lower.contains("qwen") -> 4
-                    lower.contains("kimi") -> 5
-                    lower.contains("gpt-oss-20b") -> 6
-                    lower == "llama-3.1-8b-instant" -> 7
-                    lower.contains("70b") -> 8
-                    lower.contains("llama") -> 9
-                    else -> 10
+                    lower.contains("gpt-oss-120b") -> 0
+                    lower.contains("qwen3.8-27b") -> 1
+                    lower.contains("gpt-oss-20b") -> 2
+                    lower == "llama-3.3-70b-versatile" -> 3
+                    lower.contains("qwen3") || lower.contains("qwen") -> 4
+                    lower.contains("llama-4-maverick") -> 5
+                    lower.contains("llama-4-scout") -> 6
+                    lower.contains("kimi") -> 7
+                    lower == "llama-3.1-8b-instant" -> 8
+                    else -> 9
                 }
-            }.take(6)
+            }.take(5)
         } else {
             listOf(
-                "llama-3.3-70b-versatile",
-                "llama-3.1-8b-instant",
-                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "openai/gpt-oss-120b",
+                "qwen/qwen3.8-27b",
                 "openai/gpt-oss-20b"
             )
         }
@@ -259,7 +369,8 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                 label = "Groq ($modelId)",
                 url = "https://api.groq.com/openai/v1/chat/completions",
                 apiKey = settings.groqKey.trim(),
-                model = modelId
+                model = modelId,
+                isOpenAi = false
             )
         }
     }
@@ -283,7 +394,7 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
 
         for ((modelIndex, model) in models.withIndex()) {
             if (modelIndex > 0) {
-                onProgress("Probando modelo alternativo de audio ($model)...")
+                onProgress("Cambiando a modelo de audio alternativo ($model)...")
             }
 
             for (attempt in 1..2) {
@@ -306,7 +417,7 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                     .build()
 
                 var shouldSwitchModel = false
-                var shouldRetryDelay = false
+                var retryWaitMs = 0L
 
                 try {
                     client.newCall(request).execute().use { response ->
@@ -314,16 +425,21 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                         if (response.isSuccessful) {
                             return parseWhisperVerboseJson(body, offsetSec)
                         }
-                        lastError = "Error transcribiendo con $model (${response.code}): ${extractApiError(body)}"
+                        val errMsg = extractApiError(body)
+                        lastError = "Error transcribiendo con $model (${response.code}): $errMsg"
                         if (response.code == 401) {
-                            throw IllegalStateException("Llave inválida: ${extractApiError(body)}")
+                            throw IllegalStateException("Llave inválida: $errMsg")
                         }
                         if (response.code == 429 || response.code >= 500) {
-                            if (attempt < 2) {
-                                shouldRetryDelay = true
+                            if (isHourlyOrDailyAudioQuotaError(errMsg)) {
+                                // Cupo de 30 min/hora agotado en este Whisper -> saltar de inmediato al otro Whisper
+                                shouldSwitchModel = true
+                            } else if (attempt < 2) {
+                                retryWaitMs = parseRetryAfterMs(response.header("retry-after"), errMsg, 5_000L)
+                            } else {
+                                shouldSwitchModel = true
                             }
                         } else {
-                            // 400 / 403 / 404: probar el siguiente modelo disponible
                             shouldSwitchModel = true
                         }
                     }
@@ -332,22 +448,27 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
                 } catch (e: Exception) {
                     lastError = "Error de conexión transcribiendo con $model: ${e.message}"
                     if (attempt < 2) {
-                        delay(2500L)
+                        retryWaitMs = 3_000L
                     }
                 }
 
                 if (shouldSwitchModel) {
                     break
                 }
-                if (shouldRetryDelay) {
-                    onProgress("Servidor ocupado en $partLabel. Reintentando...")
-                    delay(3500L)
+                if (retryWaitMs > 0L) {
+                    val secs = ((retryWaitMs + 999L) / 1000L).coerceAtLeast(1L)
+                    onProgress("Servidor ocupado en $partLabel. Esperando ${secs}s...")
+                    delay(retryWaitMs)
                 }
             }
         }
         throw IllegalStateException(lastError)
     }
 
+    /**
+     * Compacta los segmentos de Whisper cada ~35 segundos o ~420 caracteres.
+     * Conserva el 100% de lo hablado y marcas reales [MM:SS], pero ahorra ~35% de tokens.
+     */
     private fun parseWhisperVerboseJson(jsonText: String, offsetSec: Double): TranscriptionPart {
         val json = JSONObject(jsonText)
         val segments = json.optJSONArray("segments")
@@ -355,22 +476,44 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
         var maxEndSec = 0.0
 
         if (segments != null && segments.length() > 0) {
+            var blockStartSec = -1.0
+            val blockText = StringBuilder()
+
+            fun flushBlock() {
+                if (blockText.isNotEmpty() && blockStartSec >= 0.0) {
+                    sb.append("[")
+                        .append(formatTimestamp(offsetSec + blockStartSec))
+                        .append("] ")
+                        .append(blockText.toString().trim())
+                        .append("\n")
+                    blockText.clear()
+                    blockStartSec = -1.0
+                }
+            }
+
             for (i in 0 until segments.length()) {
                 val seg = segments.getJSONObject(i)
                 val start = seg.optDouble("start", 0.0)
                 val end = seg.optDouble("end", start)
-                val text = seg.optString("text", "").trim()
+                val text = seg.optString("text", "").replace(Regex("\\s+"), " ").trim()
                 if (end > maxEndSec) maxEndSec = end
-                if (text.isNotEmpty()) {
-                    sb.append("[")
-                        .append(formatTimestamp(offsetSec + start))
-                        .append("] ")
-                        .append(text)
-                        .append("\n")
+                if (text.isEmpty()) continue
+
+                if (blockStartSec < 0.0) {
+                    blockStartSec = start
+                } else if (start - blockStartSec >= 35.0 || blockText.length + text.length >= 420) {
+                    flushBlock()
+                    blockStartSec = start
                 }
+
+                if (blockText.isNotEmpty()) {
+                    blockText.append(" ")
+                }
+                blockText.append(text)
             }
+            flushBlock()
         } else {
-            val plain = json.optString("text", "").trim()
+            val plain = json.optString("text", "").replace(Regex("\\s+"), " ").trim()
             if (plain.isNotEmpty()) {
                 sb.append("[")
                     .append(formatTimestamp(offsetSec))
@@ -391,38 +534,408 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
         candidates: List<SummaryCandidate>,
         onProgress: (String) -> Unit
     ): String {
+        val scheduler = ModelScheduler(candidates)
+
         if (settings.useOpenAiMode || transcript.length <= MAX_TRANSCRIPT_CHARS_PER_CALL) {
-            onProgress("Generando resumen detallado con IA...")
-            return callChatWithFallback(
-                systemPrompt = SUMMARY_PROMPT,
-                userContent = "Transcripción completa con marcas de tiempo:\n\n$transcript",
-                candidates = candidates,
+            onProgress("Generando informe detallado con IA...")
+            return callWithAdaptiveSplit(
+                transcriptSlice = transcript,
+                isFullMeeting = true,
+                label = "grabación completa",
+                scheduler = scheduler,
                 onProgress = onProgress
             )
         }
 
         val parts = splitTranscriptByLength(transcript, MAX_TRANSCRIPT_CHARS_PER_CALL)
-        val combined = StringBuilder()
+        val partSummaries = mutableListOf<Pair<String, String>>()
+
         parts.forEachIndexed { idx, partText ->
             val partNum = idx + 1
-            onProgress("Resumiendo tramo $partNum de ${parts.size} con IA...")
-            val partSummary = callChatWithFallback(
-                systemPrompt = PART_SUMMARY_PROMPT,
-                userContent = "Tramo $partNum de ${parts.size} de la transcripción:\n\n$partText",
-                candidates = candidates,
+            val timeRange = extractTimeRange(partText)
+            val label = "tramo $partNum de ${parts.size}"
+            onProgress("Resumiendo $label $timeRange...")
+
+            val partSummary = callWithAdaptiveSplit(
+                transcriptSlice = partText,
+                isFullMeeting = false,
+                label = label,
+                scheduler = scheduler,
                 onProgress = onProgress
             )
-            if (combined.isNotEmpty()) {
-                combined.append("\n\n----------------------------------------\n\n")
-            }
-            combined.append("=== PARTE $partNum DE ${parts.size} ===\n\n")
-            combined.append(partSummary)
 
+            val header = if (timeRange.isNotEmpty()) {
+                "=== TRAMO $partNum DE ${parts.size} ($timeRange) ==="
+            } else {
+                "=== TRAMO $partNum DE ${parts.size} ==="
+            }
+            partSummaries.add(header to partSummary)
+
+            // Rotar al siguiente modelo gratuito (cada modelo tiene su propio cupo de 8,000 TPM)
+            scheduler.advanceRotation()
             if (idx < parts.lastIndex) {
-                delay(4000L)
+                delay(2000L)
             }
         }
-        return combined.toString().trim()
+
+        // Paso final: consolidar fechas, tareas y cifras clave de toda la reunion arriba del informe
+        var masterSummary = ""
+        try {
+            onProgress("Consolidando datos, fechas y tareas de toda la reunión...")
+            val keyPointsDigest = buildDigestForConsolidation(partSummaries)
+            if (keyPointsDigest.isNotBlank()) {
+                masterSummary = callChatWithScheduler(
+                    systemPrompt = CONSOLIDATION_PROMPT,
+                    userContent = "Puntos extraídos de todos los tramos de la reunión:\n\n$keyPointsDigest",
+                    scheduler = scheduler,
+                    requireFiveSections = false,
+                    onProgress = onProgress
+                )
+            }
+        } catch (_: Exception) {
+            masterSummary = ""
+        }
+
+        val finalDoc = StringBuilder()
+        if (masterSummary.isNotBlank()) {
+            finalDoc.append("=== RESUMEN EJECUTIVO CONSOLIDADO ===\n\n")
+            finalDoc.append(masterSummary.trim())
+            finalDoc.append("\n\n========================================\n\n")
+            finalDoc.append("=== DESARROLLO DETALLADO POR TRAMO ===\n\n")
+        }
+
+        partSummaries.forEachIndexed { idx, (header, body) ->
+            if (idx > 0) {
+                finalDoc.append("\n\n----------------------------------------\n\n")
+            }
+            finalDoc.append(header).append("\n\n").append(body.trim())
+        }
+
+        return finalDoc.toString().trim()
+    }
+
+    private suspend fun callWithAdaptiveSplit(
+        transcriptSlice: String,
+        isFullMeeting: Boolean,
+        label: String,
+        scheduler: ModelScheduler,
+        onProgress: (String) -> Unit
+    ): String {
+        val prompt = if (isFullMeeting) FULL_SUMMARY_PROMPT else PART_SUMMARY_PROMPT
+        val userPrefix = if (isFullMeeting) {
+            "Transcripción completa con marcas de tiempo:\n\n"
+        } else {
+            "Transcripción de $label con marcas de tiempo (OBLIGATORIO: entrega SIEMPRE las 5 secciones numeradas del 1 al 5 en puntos separados):\n\n"
+        }
+
+        return try {
+            callChatWithScheduler(
+                systemPrompt = prompt,
+                userContent = userPrefix + transcriptSlice,
+                scheduler = scheduler,
+                requireFiveSections = true,
+                onProgress = onProgress
+            )
+        } catch (tooLarge: PayloadTooLargeForModelException) {
+            if (transcriptSlice.length <= MIN_RECURSIVE_SPLIT_CHARS) {
+                throw IllegalStateException(tooLarge.message)
+            }
+            val halfSize = (transcriptSlice.length / 2).coerceAtLeast(MIN_RECURSIVE_SPLIT_CHARS)
+            val subParts = splitTranscriptByLength(transcriptSlice, halfSize)
+            if (subParts.size <= 1) {
+                throw IllegalStateException(tooLarge.message)
+            }
+            val sb = StringBuilder()
+            subParts.forEachIndexed { subIdx, subText ->
+                val subLabel = "$label (subtramo ${subIdx + 1}/${subParts.size})"
+                onProgress("Ajustando tamaño de tokens para $subLabel...")
+                val subResult = callWithAdaptiveSplit(
+                    transcriptSlice = subText,
+                    isFullMeeting = false,
+                    label = subLabel,
+                    scheduler = scheduler,
+                    onProgress = onProgress
+                )
+                if (sb.isNotEmpty()) {
+                    sb.append("\n\n")
+                }
+                val subRange = extractTimeRange(subText)
+                if (subRange.isNotEmpty()) {
+                    sb.append("--- Subtramo ${subIdx + 1} ($subRange) ---\n\n")
+                }
+                sb.append(subResult)
+                scheduler.advanceRotation()
+            }
+            sb.toString().trim()
+        }
+    }
+
+    private suspend fun callChatWithScheduler(
+        systemPrompt: String,
+        userContent: String,
+        scheduler: ModelScheduler,
+        requireFiveSections: Boolean,
+        onProgress: (String) -> Unit
+    ): String {
+        val messages = JSONArray().apply {
+            put(JSONObject().apply {
+                put("role", "system")
+                put("content", systemPrompt)
+            })
+            put(JSONObject().apply {
+                put("role", "user")
+                put("content", userContent)
+            })
+        }
+
+        var lastError = "No se encontró ninguna IA disponible para generar el resumen."
+        var bestFallbackContent = ""
+        var tooLargeCount = 0
+
+        for (cycle in 1..3) {
+            val ordered = scheduler.orderedForNextCall()
+            if (ordered.isEmpty()) break
+
+            var triedImmediateModel = false
+
+            for (candidate in ordered) {
+                val waitMs = scheduler.remainingCooldownMs(candidate.model)
+                if (waitMs > 0L) continue
+
+                triedImmediateModel = true
+                val payload = buildChatPayload(candidate, messages)
+
+                val request = Request.Builder()
+                    .url(candidate.url)
+                    .addHeader("Authorization", "Bearer ${candidate.apiKey}")
+                    .addHeader("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                var attemptResult: String? = null
+
+                try {
+                    client.newCall(request).execute().use { response ->
+                        val body = response.body?.string().orEmpty()
+                        if (response.isSuccessful) {
+                            val json = JSONObject(body)
+                            val choices = json.optJSONArray("choices")
+                            val rawContent = choices?.optJSONObject(0)
+                                ?.optJSONObject("message")
+                                ?.optString("content", "")
+                                .orEmpty()
+                            val cleaned = cleanModelOutput(rawContent)
+                            if (cleaned.isNotEmpty()) {
+                                attemptResult = cleaned
+                            } else {
+                                lastError = "${candidate.label} devolvió una respuesta vacía."
+                                scheduler.markCooldown(candidate.model, 10_000L)
+                            }
+                        } else {
+                            val errMsg = extractApiError(body)
+                            lastError = "Error en ${candidate.label} (${response.code}): $errMsg"
+
+                            if (response.code == 401) {
+                                throw IllegalStateException("Llave inválida: $errMsg")
+                            } else if (response.code == 413 || isRequestTooLargeError(errMsg)) {
+                                tooLargeCount++
+                                scheduler.markCooldown(candidate.model, 10_000L)
+                            } else if (response.code == 429) {
+                                if (isDailyQuotaError(errMsg)) {
+                                    scheduler.markExhausted(candidate.model)
+                                } else {
+                                    val wait = parseRetryAfterMs(
+                                        response.header("retry-after") ?: response.header("x-ratelimit-reset-tokens"),
+                                        errMsg,
+                                        18_000L
+                                    )
+                                    scheduler.markCooldown(candidate.model, wait)
+                                }
+                            } else if (response.code == 403 || response.code == 404) {
+                                scheduler.markExhausted(candidate.model)
+                            } else {
+                                scheduler.markCooldown(candidate.model, 8_000L)
+                            }
+                        }
+                    }
+                } catch (e: IllegalStateException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = "Error de conexión con ${candidate.label}: ${e.message}"
+                    scheduler.markCooldown(candidate.model, 6_000L)
+                }
+
+                val validContent = attemptResult
+                if (validContent != null) {
+                    if (!requireFiveSections || hasCompleteFiveSectionStructure(validContent)) {
+                        return validContent
+                    }
+                    if (validContent.length > bestFallbackContent.length) {
+                        bestFallbackContent = validContent
+                    }
+                    onProgress("Ajustando formato de 5 secciones con otro modelo...")
+                    scheduler.markCooldown(candidate.model, 12_000L)
+                }
+            }
+
+            if (bestFallbackContent.isNotEmpty()) {
+                return bestFallbackContent
+            }
+
+            if (tooLargeCount >= ordered.size && ordered.isNotEmpty()) {
+                throw PayloadTooLargeForModelException(lastError)
+            }
+
+            val minWait = scheduler.shortestWaitAmongActive()
+            if (minWait == null) {
+                break
+            }
+            if (!triedImmediateModel || minWait > 0L) {
+                val waitNow = minWait.coerceIn(3_000L, MAX_RATE_LIMIT_WAIT_MS)
+                val secs = ((waitNow + 999L) / 1000L).coerceAtLeast(1L)
+                onProgress("Cupo por minuto de Groq lleno. Esperando ${secs}s para continuar...")
+                delay(waitNow)
+            }
+        }
+
+        if (bestFallbackContent.isNotEmpty()) {
+            return bestFallbackContent
+        }
+        if (tooLargeCount > 0) {
+            throw PayloadTooLargeForModelException(lastError)
+        }
+        throw IllegalStateException(lastError)
+    }
+
+    /**
+     * Configura reasoning_effort de forma segura para los modelos razonadores de Groq:
+     * - qwen3* -> "none" (desactiva razonamiento oculto y dedica el 100% de tokens al resumen)
+     * - gpt-oss-* -> "low" (evita que gaste los 8,000 TPM pensando y devuelva contenido vacio)
+     */
+    private fun buildChatPayload(candidate: SummaryCandidate, messages: JSONArray): JSONObject {
+        val lowerModel = candidate.model.lowercase()
+        return JSONObject().apply {
+            put("model", candidate.model)
+            put("messages", messages)
+            put("temperature", 0.2)
+            put("max_completion_tokens", 2200)
+            if (!candidate.isOpenAi) {
+                when {
+                    lowerModel.contains("gpt-oss") -> put("reasoning_effort", "low")
+                    lowerModel.contains("qwen3") -> put("reasoning_effort", "none")
+                }
+            }
+        }
+    }
+
+    private fun hasCompleteFiveSectionStructure(text: String): Boolean {
+        val has1 = Regex("""(?m)^\s*(?:#{1,3}\s*)?(?:\*{1,2})?1\.\s+""").containsMatchIn(text)
+        val has2 = Regex("""(?m)^\s*(?:#{1,3}\s*)?(?:\*{1,2})?2\.\s+""").containsMatchIn(text)
+        val has3 = Regex("""(?m)^\s*(?:#{1,3}\s*)?(?:\*{1,2})?3\.\s+""").containsMatchIn(text)
+        val has4 = Regex("""(?m)^\s*(?:#{1,3}\s*)?(?:\*{1,2})?4\.\s+""").containsMatchIn(text)
+        val has5 = Regex("""(?m)^\s*(?:#{1,3}\s*)?(?:\*{1,2})?5\.\s+""").containsMatchIn(text)
+        return has1 && has2 && has3 && has4 && has5
+    }
+
+    private fun buildDigestForConsolidation(partSummaries: List<Pair<String, String>>): String {
+        val fullJoined = StringBuilder()
+        partSummaries.forEach { (header, body) ->
+            fullJoined.append(header).append("\n").append(body).append("\n\n")
+        }
+        if (fullJoined.length <= MAX_TRANSCRIPT_CHARS_PER_CALL) {
+            return fullJoined.toString().trim()
+        }
+
+        val compact = StringBuilder()
+        val sectionHeaderRegex = Regex("""^\s*(?:#{1,3}\s*)?(?:\*{1,2})?([1-5])\.\s+""")
+        partSummaries.forEach { (header, body) ->
+            compact.append(header).append("\n")
+            var currentSection = 0
+            for (line in body.lines()) {
+                val match = sectionHeaderRegex.find(line)
+                if (match != null) {
+                    currentSection = match.groupValues[1].toIntOrNull() ?: 0
+                }
+                if (currentSection in setOf(1, 3, 4, 5)) {
+                    compact.append(line).append("\n")
+                }
+            }
+            compact.append("\n")
+        }
+        val result = compact.toString().trim()
+        return if (result.length <= MAX_TRANSCRIPT_CHARS_PER_CALL) {
+            result
+        } else {
+            result.take(MAX_TRANSCRIPT_CHARS_PER_CALL)
+        }
+    }
+
+    private fun cleanModelOutput(raw: String): String {
+        val noThink = raw.replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "").trim()
+        return noThink.lines().joinToString("\n") { line ->
+            val trimmed = line.trim()
+            val m = Regex("""^(?:#{1,3}\s*)?\*{0,2}([1-5]\.\s+[^*]+?)\*{0,2}$""").matchEntire(trimmed)
+            if (m != null) m.groupValues[1].trim() else line
+        }.trim()
+    }
+
+    private fun extractTimeRange(transcriptPart: String): String {
+        val tsRegex = Regex("""\[(\d{2}:\d{2}(?::\d{2})?)]""")
+        val matches = tsRegex.findAll(transcriptPart).toList()
+        if (matches.isEmpty()) return ""
+        val first = matches.first().groupValues[1]
+        val last = matches.last().groupValues[1]
+        return "[$first - $last]"
+    }
+
+    private fun isDailyQuotaError(errMsg: String): Boolean {
+        val lower = errMsg.lowercase()
+        return lower.contains("tokens per day") ||
+            lower.contains("requests per day") ||
+            lower.contains("(tpd)") ||
+            lower.contains("(rpd)")
+    }
+
+    private fun isHourlyOrDailyAudioQuotaError(errMsg: String): Boolean {
+        val lower = errMsg.lowercase()
+        return isDailyQuotaError(errMsg) ||
+            lower.contains("audio seconds per hour") ||
+            lower.contains("audio seconds per day") ||
+            lower.contains("(ash)") ||
+            lower.contains("(asd)")
+    }
+
+    private fun isRequestTooLargeError(errMsg: String): Boolean {
+        val lower = errMsg.lowercase()
+        return lower.contains("request too large") ||
+            lower.contains("context length") ||
+            lower.contains("maximum context") ||
+            lower.contains("reduce the length") ||
+            (lower.contains("tokens per minute") && lower.contains("requested") && lower.contains("limit"))
+    }
+
+    private fun parseRetryAfterMs(headerVal: String?, errMsg: String, defaultMs: Long): Long {
+        val candidates = listOfNotNull(headerVal, errMsg)
+        for (src in candidates) {
+            val minSec = Regex("""(\d+)m(\d+(?:\.\d+)?)s""").find(src)
+            if (minSec != null) {
+                val m = minSec.groupValues[1].toLongOrNull() ?: 0L
+                val s = minSec.groupValues[2].toDoubleOrNull() ?: 0.0
+                return (((m * 60) + s) * 1000.0).toLong().coerceIn(3_000L, MAX_RATE_LIMIT_WAIT_MS) + 1_500L
+            }
+            val secMatch = Regex("""(?:try again in\s+)?(\d+(?:\.\d+)?)\s*s\b""", RegexOption.IGNORE_CASE).find(src)
+            if (secMatch != null) {
+                val s = secMatch.groupValues[1].toDoubleOrNull()
+                if (s != null && s > 0.0) {
+                    return (s * 1000.0).toLong().coerceIn(3_000L, MAX_RATE_LIMIT_WAIT_MS) + 1_500L
+                }
+            }
+            val plainNum = src.trim().toDoubleOrNull()
+            if (plainNum != null && plainNum > 0.0) {
+                return (plainNum * 1000.0).toLong().coerceIn(3_000L, MAX_RATE_LIMIT_WAIT_MS) + 1_500L
+            }
+        }
+        return defaultMs
     }
 
     private fun splitTranscriptByLength(transcript: String, maxChars: Int): List<String> {
@@ -450,78 +963,6 @@ Redacta en español un resumen exhaustivo y cronológico de ESTE fragmento sin o
             result.add(current.toString().trim())
         }
         return result
-    }
-
-    private suspend fun callChatWithFallback(
-        systemPrompt: String,
-        userContent: String,
-        candidates: List<SummaryCandidate>,
-        onProgress: (String) -> Unit
-    ): String {
-        val messages = JSONArray().apply {
-            put(JSONObject().apply {
-                put("role", "system")
-                put("content", systemPrompt)
-            })
-            put(JSONObject().apply {
-                put("role", "user")
-                put("content", userContent)
-            })
-        }
-
-        var lastError = "No se encontró ninguna IA disponible para generar el resumen."
-
-        for ((index, candidate) in candidates.withIndex()) {
-            if (candidate.apiKey.isBlank()) continue
-
-            if (index > 0) {
-                onProgress("Cambiando a ${candidate.label}...")
-                delay(1500L)
-            }
-
-            val payload = JSONObject().apply {
-                put("model", candidate.model)
-                put("messages", messages)
-                put("temperature", 0.2)
-            }
-
-            val request = Request.Builder()
-                .url(candidate.url)
-                .addHeader("Authorization", "Bearer ${candidate.apiKey}")
-                .addHeader("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-
-            try {
-                client.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        val json = JSONObject(body)
-                        val choices = json.optJSONArray("choices")
-                        val content = choices?.optJSONObject(0)
-                            ?.optJSONObject("message")
-                            ?.optString("content", "")
-                            ?.trim()
-                            .orEmpty()
-                        if (content.isNotEmpty()) {
-                            return content
-                        }
-                        lastError = "${candidate.label} devolvió una respuesta vacía."
-                    } else {
-                        lastError = "Error en ${candidate.label} (${response.code}): ${extractApiError(body)}"
-                        if (response.code == 401) {
-                            throw IllegalStateException("Llave inválida: ${extractApiError(body)}")
-                        }
-                    }
-                }
-            } catch (e: IllegalStateException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = "Error de conexión con ${candidate.label}: ${e.message}"
-            }
-        }
-
-        throw IllegalStateException(lastError)
     }
 
     private fun extractApiError(body: String): String {
